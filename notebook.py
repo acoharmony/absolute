@@ -284,11 +284,22 @@ def _(mo):
     # Use certifi explicitly — alpine base has no system CA bundle.
     SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 
+    # api.ipify.org is itself Cloudflare-fronted, so a failure here often
+    # tells you the *same* middlebox that's blocking Absolute is also
+    # intercepting this probe — not "you have no egress". Surface the real
+    # reason, then flag TLS-verify failures as a likely MITM signal.
+    egress_target = "https://api.ipify.org"
     try:
-        with _urlreq.urlopen("https://api.ipify.org", timeout=5, context=SSL_CTX) as _r:
-            egress_ipv4 = _r.read().decode().strip()
+        with _urlreq.urlopen(egress_target, timeout=5, context=SSL_CTX) as _r:
+            egress_result = _r.read().decode().strip()
+            egress_is_tls_mitm = False
     except Exception as _e:
-        egress_ipv4 = f"(failed: {type(_e).__name__})"
+        _reason = getattr(_e, "reason", _e)
+        _msg = str(_reason)
+        egress_result = f"failed — {type(_e).__name__}: {_msg}"
+        egress_is_tls_mitm = (
+            "CERTIFICATE_VERIFY_FAILED" in _msg or "self-signed" in _msg.lower()
+        )
 
     # IPv6 reachability gate — controls whether we count AAAA failures as "blocks".
     def _has_ipv6_route():
@@ -309,7 +320,7 @@ def _(mo):
     | Container hostname | `{socket.gethostname()}` |
     | Platform | `{platform.platform()}` |
     | UTC time | `{datetime.now(timezone.utc).isoformat(timespec="seconds")}` |
-    | Public egress IPv4 | `{egress_ipv4}` |
+    | Egress probe (`api.ipify.org`) | `{egress_result}` |
     | IPv6 default route | `{"present" if ipv6_available else "ABSENT — AAAA probes will be marked N/A"}` |
     | HTTP_PROXY | `{proxy_http or "(unset)"}` |
     | HTTPS_PROXY | `{proxy_https or "(unset)"}` |
@@ -343,7 +354,37 @@ def _(mo):
         )
     )
 
-    mo.vstack([mo.md(_env_md), _proxy_warning, _v6_warning])
+    _egress_warning = (
+        mo.callout(
+            mo.md(
+                "**Egress probe failed with TLS `CERTIFICATE_VERIFY_FAILED`.** "
+                f"`{egress_target}` is Cloudflare-fronted, so this almost always means "
+                "a TLS-intercepting middlebox is in the path *for this container too*. "
+                "If you see the same kind of failure for Absolute hosts in §5, the cause "
+                "is likely the same. (On UniFi, this is NeXT AI SSL Inspection — but the "
+                "UniFi Express does not have that feature, so check upstream gateways or "
+                "an in-host security agent.)"
+            ),
+            kind="danger",
+        )
+        if egress_is_tls_mitm
+        else (
+            mo.callout(
+                mo.md(
+                    f"**Egress probe failed:** `{egress_result}`. The probe target "
+                    f"(`{egress_target}`) may itself be blocked. Sections 4–6 will "
+                    "tell you whether Absolute endpoints are reachable directly."
+                ),
+                kind="warn",
+            )
+            if egress_result.startswith("failed")
+            else mo.callout(
+                mo.md(f"Public egress IPv4: `{egress_result}`."), kind="success"
+            )
+        )
+    )
+
+    mo.vstack([mo.md(_env_md), _proxy_warning, _v6_warning, _egress_warning])
     return SSL_CTX, has_proxy, ipv6_available
 
 
