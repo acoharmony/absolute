@@ -5,6 +5,11 @@ the Absolute US Datacenter (USDC). Source-of-truth KB:
 https://community.absolute.com/s/article/US-Datacenter-USDC-Required-Configuration-Settings-IPFirewall
 (local copy: [`article.md`](./article.md), with errata).
 
+Optional sidecar lab: a Squid forward proxy with hot-swappable policies and
+a controlled probe runner, so the same KB curls can be replayed through
+deliberately-broken network conditions to demonstrate which policy produces
+which symptom.
+
 ## What it checks
 
 The notebook walks the OSI stack from the bottom up. Each section is
@@ -13,13 +18,15 @@ finding at layer N+1.
 
 | Section | Layer | What it answers |
 |---|---|---|
-| 1. Environment & IPv6 sanity gate | host | Is there even a default IPv6 route? AAAA-only "blocks" without one are environment, not firewall. |
+| 1. Environment & egress sanity | host | IPv6 default route present? Egress probe to `api.ipify.org` succeeds? A TLS verify failure here is a likely **MITM signal** — `api.ipify.org` is Cloudflare-fronted, so the probe doubles as a canary for the same middlebox that may be intercepting Absolute. |
 | 2. DNS resolution | L7 (DNS) | Does every KB-listed FQDN resolve? Is the family correct (`ipv4.cadc` is A-only, `ipv6.cadc` is AAAA-only). |
 | 3. IP-space membership | L3 | Per-host expected-network tagger. Agent hosts must land in `199.91.188.0/22`. Cloudflare/CloudFront/Akamai/Google hosts must land in their respective allocations — drift inside those is normal CDN behaviour, not a hijack. |
 | 4. TCP reachability | L4 | Connect once per family the host advertises. v6 attempts gated on §1. |
 | 5. TLS chain inspection | L5 | Full peer chain, leaf SAN match, TLS version + cipher, days-until-expiry, OCSP/CRL distribution-point reachability. Issuer must match SSL.com (agent) or GTS/Cloudflare (web). |
-| 6. KB curl validations + extended HTTP | L7 (HTTP) | The four KB-mandated probes plus HEAD-vs-GET, redirect handling, and a throughput sample on the hosted-installer ZIP. Distinguishes "code 000 (unreachable)" from "got a response, wrong code". |
+| 6. KB curl validations + extended HTTP | L7 (HTTP) | The four KB-mandated probes plus HEAD-vs-GET, redirect handling (Cloudflare 52x tagged separately as `CDN-ORIGIN-ERR`), and a throughput sample on the hosted-installer ZIP. Distinguishes `0` (unreachable) from "got a response, wrong code". |
 | 7. Decision-tree root cause | — | Severity-ranked causes derived from §1–6 with concrete remediation. |
+| 8. References & sources | — | Citations to KB, ARIN RDAP, Cloudflare docs, RFC 6960, and UniFi help articles. |
+| 9. Policy lab (optional) | — | When `LAB_ENABLED=1` and the sidecars are up, replay probes through a controllable Squid proxy. |
 
 ## KB errata baked into the probes
 
@@ -75,15 +82,49 @@ Where to look in the UniFi Network app on the UX:
 - Settings > Security > Firewall Rules / Zone-Based Firewall
 - Settings > Profiles > Application / Domain block lists
 
-## Stateless / immutable guarantees
+If §1 of the notebook shows `CERTIFICATE_VERIFY_FAILED` on the egress probe
+*despite* the gateway being a UX, the interception is happening somewhere
+else: an upstream ISP middlebox, a host-resident security agent, or another
+device sitting between the UX and the WAN.
+
+## The optional policy lab
+
+Two sidecars (off by default) let you replay the KB probes through a
+Squid forward proxy whose policy you flip on demand:
+
+- **`policy-proxy`** — Debian + `squid-openssl`. Listens on `:3128` (proxy)
+  and `:8081` (admin REST API). Mints a throwaway CA into tmpfs at startup
+  for the `intercept-tls` policy; key never persists.
+- **`lab-client`** — Debian + curl + Python. All HTTP/HTTPS forced through
+  `policy-proxy` via env. Exposes `/probes/run` returning JSON shaped to
+  match the notebook's existing tables.
+
+### Available policies
+
+| Policy | What it does | Notebook signal |
+|---|---|---|
+| `allow-all` | Pass everything through (`ssl_bump splice all`). Baseline. | §6 should match direct probes (subject to upstream reachability). |
+| `deny-all` | Reject everything. Sanity check. | §6 KB-1 returns 403; HTTPS probes RST on CONNECT. |
+| `block-agent-cidr` | `dst 199.91.188.0/22` denied. Simulates a firewall block. | §6 KB-1/2/3 fail; KB-4 (Cloudflare) passes. |
+| `block-agent-fqdns` | `dstdomain .namequery.com .absolute.com` denied. | Same shape as above but DNS-independent. |
+| `block-port-80` | All port-80 outbound denied. | §5 OCSP/CRL columns FAIL; §6 KB-1 fails. |
+| `intercept-tls` | `ssl_bump bump all` with the throwaway CA. The closest analog to UniFi NeXT AI SSL Inspection (which the UX **cannot** do — see above). | §5 issuer ✗ for every agent endpoint; lab-client's TLS issuer column shows `absolute-netcheck-lab CA`. |
+| `cache-agent-traffic` | Enables the small in-memory cache the KB explicitly forbids. | Repeat-probe responses may go stale. |
+
+### Stateless / immutable guarantees
+
+All three services share the same hardening profile:
 
 - `read_only: true` root filesystem.
-- Tmpfs at `/tmp` (16 MB) and `/home/probe` (16 MB) — the only writable paths.
-- No bind mounts. No named volumes. No persistence between runs.
-- `cap_drop: [ALL]`, `no-new-privileges`, non-root user (`probe`, uid 10001).
-- Notebook + venv baked into the image at build time. Nothing fetched at runtime besides the probes themselves.
+- Tmpfs for any writable path (`/tmp`, `/home/probe`, `/etc/squid/runtime`,
+  `/etc/squid/ssl_cert`, `/var/run`, `/var/log/squid`).
+- No bind mounts. No named volumes. Throwaway CA key vanishes on container exit.
+- `cap_drop: [ALL]`, `no-new-privileges`, non-root users.
+- Notebook + venv baked at build time; admin/probe code copied at build time. Nothing fetched at runtime besides the probes themselves.
 
 ## Run it
+
+### Notebook only (default)
 
 ```bash
 docker compose build
@@ -91,7 +132,33 @@ docker compose up -d
 # open http://localhost:2718
 ```
 
-Behind a corporate proxy:
+### With the policy lab
+
+```bash
+docker compose --profile lab build
+LAB_ENABLED=1 docker compose --profile lab up -d
+# open http://localhost:2718 — §9 will be active
+# admin API also exposed on http://localhost:8081
+```
+
+Inspect / drive the lab without the notebook:
+
+```bash
+# Current policy + list of options
+curl http://localhost:8081/policy
+
+# Flip to a different policy (Squid hot-reconfigures)
+curl -X POST http://localhost:8081/policy \
+     -H 'Content-Type: application/json' \
+     -d '{"name":"intercept-tls"}'
+
+# Run probes from the controlled client
+docker exec lab-client curl -X POST http://127.0.0.1:8080/probes/run \
+     -H 'Content-Type: application/json' \
+     -d '{"names":["kb_curls","tls_issuers"]}'
+```
+
+### Behind a corporate proxy
 
 ```bash
 HTTP_PROXY=http://proxy.corp:3128 \
@@ -100,12 +167,28 @@ NO_PROXY=localhost,127.0.0.1 \
   docker compose up -d
 ```
 
-## Roadmap (not yet implemented)
+### Stop everything
 
-A two-sidecar lab (`policy-proxy` + `fakeclient`) is planned for replaying
-probes through deliberately-broken policies (block-agent-IPs, intercept-TLS
-with throwaway CA, block-port-80, cache-agent-traffic, deny-all). Naming
-note: the original idea was a "UniFi controller", but UniFi base DPI is L3/L4
-classification on a gateway — not a forward proxy. Squid is the right tool
-for the L7 policy demos. The "intercept-TLS" policy is the closest analogue
-to UniFi's NeXT AI SSL Traffic Inspection.
+```bash
+docker compose --profile lab down
+```
+
+## Repository layout
+
+```
+absolute/
+├── article.md            # KB content + errata + verification commands
+├── notebook.py           # the Marimo notebook (sections 1–9)
+├── Dockerfile            # notebook image (Python 3.13 + uv + certifi)
+├── docker-compose.yml    # 3 services; lab gated by `--profile lab`
+├── pyproject.toml        # marimo, certifi, cryptography, httpx
+├── policy-proxy/         # Squid forward proxy + admin API
+│   ├── Dockerfile
+│   ├── squid.conf.base
+│   ├── squid.conf.d/     # 7 hot-swappable policy fragments
+│   ├── admin.py          # aiohttp REST API (GET/POST /policy, /healthz, /ca.pem)
+│   └── entrypoint.sh     # mints throwaway CA into tmpfs, launches Squid + admin
+└── lab-client/           # probe runner forced through policy-proxy
+    ├── Dockerfile
+    └── probe_api.py      # aiohttp /probes/run, /trust-ca, /healthz
+```
