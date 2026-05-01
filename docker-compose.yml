@@ -1,0 +1,28 @@
+# Stateless, immutable Marimo-based troubleshooter for the Absolute USDC firewall KB.
+# - read-only root filesystem; tmpfs for /tmp only
+# - no bind mounts, no named volumes
+# - all capabilities dropped, non-root user
+# - notebook + venv baked into the image at build time; nothing fetched at runtime
+services:
+  absolute-netcheck:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: absolute-netcheck:immutable
+    container_name: absolute-netcheck
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      # Marimo writes its session/config under $HOME — give it tmpfs so we stay stateless.
+      - /home/probe:rw,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    ports:
+      - "2718:2718"
+    environment:
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}

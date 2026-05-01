@@ -1,0 +1,11 @@
+[project]
+name = "absolute-netcheck"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.13"
+dependencies = [
+    "certifi>=2026.4.22",
+    "cryptography>=47.0.0",
+    "httpx>=0.28.1",
+    "marimo>=0.23.4",
+]
