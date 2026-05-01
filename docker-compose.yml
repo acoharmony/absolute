@@ -1,8 +1,13 @@
-# Stateless, immutable Marimo-based troubleshooter for the Absolute USDC firewall KB.
-# - read-only root filesystem; tmpfs for /tmp only
-# - no bind mounts, no named volumes
-# - all capabilities dropped, non-root user
-# - notebook + venv baked into the image at build time; nothing fetched at runtime
+# Stateless Marimo troubleshooter for the Absolute USDC firewall KB.
+#
+# Default service: the notebook only.
+#   docker compose up -d
+#
+# Lab mode (adds policy-proxy + lab-client sidecars):
+#   docker compose --profile lab up -d
+#
+# All three services are read-only with tmpfs for any writable paths;
+# nothing persists between runs.
 services:
   absolute-netcheck:
     build:
@@ -13,16 +18,78 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
-      # Marimo writes its session/config under $HOME — give it tmpfs so we stay stateless.
       - /home/probe:rw,nosuid,size=16m
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     restart: "no"
-    ports:
-      - "2718:2718"
+    ports: ["2718:2718"]
+    networks: [absnet]
     environment:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
+      # Lab integration — when set, §9 of the notebook unlocks the policy
+      # dropdown and replays probes through the lab client.
+      LAB_ENABLED: ${LAB_ENABLED:-0}
+      POLICY_PROXY_ADMIN: http://policy-proxy:8081
+      LAB_CLIENT_API: http://lab-client:8080
+
+  policy-proxy:
+    profiles: [lab]
+    build:
+      context: ./policy-proxy
+      dockerfile: Dockerfile
+    image: absolute-netcheck-proxy:immutable
+    container_name: policy-proxy
+    read_only: true
+    tmpfs:
+      # uid/gid=13 = the 'proxy' user inside the Debian squid-openssl image.
+      - /tmp:rw,nosuid,size=64m,uid=13,gid=13
+      - /etc/squid/ssl_cert:rw,nosuid,size=4m,uid=13,gid=13
+      - /etc/squid/runtime:rw,nosuid,size=4m,uid=13,gid=13
+      - /var/run:rw,nosuid,size=4m,uid=13,gid=13
+      - /var/log/squid:rw,nosuid,size=4m,uid=13,gid=13
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]   # Squid needs these to drop to 'proxy' user
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    expose: ["3128", "8081"]
+    ports: ["8081:8081"]   # admin API exposed for ad-hoc curl debugging
+    networks: [absnet]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=2).status==200 else 1)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  lab-client:
+    profiles: [lab]
+    build:
+      context: ./lab-client
+      dockerfile: Dockerfile
+    image: absolute-netcheck-client:immutable
+    container_name: lab-client
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=16m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    expose: ["8080"]
+    networks: [absnet]
+    depends_on:
+      policy-proxy:
+        condition: service_healthy
+    environment:
+      HTTP_PROXY:  http://policy-proxy:3128
+      HTTPS_PROXY: http://policy-proxy:3128
+      NO_PROXY:    policy-proxy,lab-client,absolute-netcheck,localhost,127.0.0.1
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status==200 else 1)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+networks:
+  absnet:
+    driver: bridge

@@ -773,102 +773,104 @@ def _(SSL_CTX, mo):
     import urllib.error as _err
     import time as _t
 
+    # Probe kinds:
+    #   "kb"        - one of the four KB-mandated curls (exact code expected)
+    #   "head"      - HEAD-vs-GET parity (any 2xx OK)
+    #   "redirect"  - follow redirects, report hops + final URL (any 2xx/3xx OK)
+    #   "throughput"- streamed download with rate measurement
+    KB_FILELIST = (
+        "https://search.us.namequery.com/downloads/public/bin/Windows/"
+        "CTES/CTES/1.0.0.3316/filelist.txt"
+    )
+    KB_INSTALLER = (
+        "https://resources.us.namequery.com/downloads/public/bin/Windows/"
+        "CTES/HDC/2.0.15.13/CtHWiPrvPackage.zip"
+    )
+    KB_CONFIG = "https://search.us.namequery.com/ctes/1.0.0/configuration"
+
     PROBES = [
-        ("kb-1", "GET", "http://search.us.namequery.com", 200, None),
-        (
-            "kb-2",
-            "GET",
-            "https://search.us.namequery.com/ctes/1.0.0/configuration",
-            401,
-            None,
-        ),
-        (
-            "kb-3",
-            "GET",
-            "https://search.us.namequery.com/downloads/public/bin/Windows/CTES/CTES/1.0.0.3316/filelist.txt",
-            200,
-            None,
-        ),
-        (
-            "kb-4",
-            "GET",
-            "https://resources.us.namequery.com/downloads/public/bin/Windows/CTES/HDC/2.0.15.13/CtHWiPrvPackage.zip",
-            200,
-            None,
-        ),
-        (
-            "head-vs-get",
-            "HEAD",
-            "https://resources.us.namequery.com/downloads/public/bin/Windows/CTES/HDC/2.0.15.13/CtHWiPrvPackage.zip",
-            200,
-            None,
-        ),
-        ("redirect", "GET", "http://cc.us.absolute.com/", 301, "follow"),
-        (
-            "throughput",
-            "GET",
-            "https://resources.us.namequery.com/downloads/public/bin/Windows/CTES/HDC/2.0.15.13/CtHWiPrvPackage.zip",
-            200,
-            "measure",
-        ),
+        ("kb-1", "GET", "http://search.us.namequery.com", 200, "kb"),
+        ("kb-2", "GET", KB_CONFIG, 401, "kb"),
+        ("kb-3", "GET", KB_FILELIST, 200, "kb"),
+        ("kb-4", "GET", KB_INSTALLER, 200, "kb"),
+        ("head-vs-get", "HEAD", KB_INSTALLER, None, "head"),
+        ("redirect", "GET", "http://cc.us.absolute.com/", None, "redirect"),
+        ("throughput", "GET", KB_INSTALLER, 200, "throughput"),
     ]
 
-    def _probe(method, url, mode, timeout=20.0):
+    def _probe(method, url, kind, timeout=20.0):
+        """Returns (code, err, elapsed_s, size, rate_kbps, final_url, redirects)."""
         t0 = _t.perf_counter()
+        # Module-level urlopen accepts `context`; OpenerDirector.open does not.
+        # Both follow redirects by default unless we plug in a no-op handler.
+        ctx = SSL_CTX if url.startswith("https") else None
+        req = _r.Request(url, method=method)
         try:
-            req = _r.Request(url, method=method)
-            opener = (
-                _r.build_opener()
-                if mode == "follow"
-                else _r.build_opener(_r.HTTPRedirectHandler())
-            )
-            ctx_kw = {"context": SSL_CTX} if url.startswith("https") else {}
-            with opener.open(req, timeout=timeout, **ctx_kw) as resp:
-                if mode == "measure":
+            with _r.urlopen(req, timeout=timeout, context=ctx) as resp:
+                final = resp.geturl()
+                hops = 1 if final != url else 0
+                if kind == "throughput":
                     bytes_read = 0
                     chunk = resp.read(65536)
-                    while chunk and bytes_read < 8 * 1024 * 1024:  # cap at 8 MB
+                    while chunk and bytes_read < 8 * 1024 * 1024:
                         bytes_read += len(chunk)
                         chunk = resp.read(65536)
                     elapsed = _t.perf_counter() - t0
-                    rate_kbps = (bytes_read / 1024) / elapsed if elapsed else 0
-                    return (
-                        resp.status,
-                        "",
-                        elapsed,
-                        bytes_read,
-                        rate_kbps,
-                        resp.geturl(),
-                    )
-                else:
-                    body_len = int(resp.headers.get("Content-Length", "-1"))
-                    elapsed = _t.perf_counter() - t0
-                    return resp.status, "", elapsed, body_len, 0.0, resp.geturl()
+                    rate = (bytes_read / 1024) / elapsed if elapsed else 0
+                    return resp.status, "", elapsed, bytes_read, rate, final, hops
+                body_len = int(resp.headers.get("Content-Length", "-1"))
+                elapsed = _t.perf_counter() - t0
+                return resp.status, "", elapsed, body_len, 0.0, final, hops
         except _err.HTTPError as e:
             elapsed = _t.perf_counter() - t0
-            return e.code, "", elapsed, -1, 0.0, url
+            # 521 / 522 / 523 are Cloudflare edge errors (origin unreachable).
+            return e.code, "", elapsed, -1, 0.0, url, 0
         except Exception as e:
             elapsed = _t.perf_counter() - t0
-            return 0, f"{type(e).__name__}: {e}", elapsed, -1, 0.0, url
+            return 0, f"{type(e).__name__}: {e}", elapsed, -1, 0.0, url, 0
+
+    def _verdict(kind, code, expected, err, size, rate, final, hops, url):
+        if code == 0:
+            return f"UNREACHABLE — {err}", "unreachable"
+        if kind == "kb":
+            if code == expected:
+                return f"OK ({code})", None
+            return f"WRONG-CODE — got {code}, expected {expected}", f"got {code}"
+        if kind == "head":
+            return (
+                (f"OK ({code})", None)
+                if 200 <= code < 300
+                else (f"WRONG-CODE — got {code}", f"got {code}")
+            )
+        if kind == "redirect":
+            arrow = f" → `{final}` ({hops} hop{'s' if hops != 1 else ''})"
+            if 200 <= code < 400:
+                return f"OK ({code}){arrow}", None
+            if 520 <= code < 530:
+                return (
+                    f"CDN-ORIGIN-ERR — {code} (Cloudflare edge couldn't reach origin){arrow}",
+                    f"cdn-{code}",
+                )
+            return f"UNEXPECTED — {code}{arrow}", f"got {code}"
+        if kind == "throughput":
+            tail = f" · {size / 1024:.0f} KB @ {rate:.0f} KB/s" if size > 0 else ""
+            if code == expected:
+                return f"OK ({code}){tail}", None
+            return f"WRONG-CODE — got {code}, expected {expected}{tail}", f"got {code}"
+        return f"({code})", None
 
     probe_failures = []
     probe_records = []
     _rows = []
-    for _name, _method, _url, _expected, _mode in PROBES:
-        _code, _err_str, _t_s, _size, _rate, _final = _probe(_method, _url, _mode)
-        _ok = (_code == _expected) or (_mode == "follow" and _code in (200, 301, 302))
-        if _code == 0:
-            _verdict = f"UNREACHABLE — {_err_str}"
-            probe_failures.append((_name, _url, _expected, "unreachable"))
-        elif _ok:
-            _verdict = f"OK ({_code})"
-        else:
-            _verdict = f"WRONG-CODE — got {_code}, expected {_expected}"
-            probe_failures.append((_name, _url, _expected, f"got {_code}"))
-        if _mode == "measure" and _size > 0:
-            _verdict += f" · {_size / 1024:.0f} KB @ {_rate:.0f} KB/s"
-        if _mode == "follow":
-            _verdict += f" → `{_final}`"
+    for _name, _method, _url, _expected, _kind in PROBES:
+        _code, _err_str, _t_s, _size, _rate, _final, _hops = _probe(
+            _method, _url, _kind
+        )
+        _v_text, _fail_tag = _verdict(
+            _kind, _code, _expected, _err_str, _size, _rate, _final, _hops, _url
+        )
+        if _fail_tag is not None:
+            probe_failures.append((_name, _url, _expected, _fail_tag))
         probe_records.append(
             {
                 "name": _name,
@@ -880,10 +882,17 @@ def _(SSL_CTX, mo):
                 "size": _size,
                 "rate_kbps": _rate,
                 "final_url": _final,
+                "redirects": _hops,
+                "kind": _kind,
             }
         )
+        _exp_str = (
+            "any 2xx"
+            if _kind == "head"
+            else ("any 2xx/3xx" if _kind == "redirect" else str(_expected))
+        )
         _rows.append(
-            f"| `{_name}` | {_method} | `{_url}` | {_expected} | {_t_s * 1000:.0f} ms | {_verdict} |"
+            f"| `{_name}` | {_method} | `{_url}` | {_exp_str} | {_t_s * 1000:.0f} ms | {_v_text} |"
         )
     mo.md(
         "| Probe | Method | URL | Expected | Time | Result |\n|---|---|---|---|---|---|\n"
@@ -1175,6 +1184,189 @@ def _(mo):
     - [CyberSecure (Proofpoint)](https://help.ui.com/hc/en-us/articles/25930305913751) — UDM-Pro / UCG-Max / EFG tier only.
     - [IDS/IPS](https://help.ui.com/hc/en-us/articles/360006893234) — not enumerated for UX.
     """)
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md(r"""
+    ## 9. Policy lab (optional)
+
+    Active only when `LAB_ENABLED=1` and the `policy-proxy` + `lab-client`
+    sidecars are running (`docker compose --profile lab up -d`).
+
+    The lab lets you re-run the KB curl probes through a Squid forward proxy
+    whose policy you flip from a dropdown — `allow-all`, `deny-all`,
+    `block-agent-cidr`, `block-agent-fqdns`, `block-port-80`, `intercept-tls`,
+    or `cache-agent-traffic`. The `intercept-tls` policy uses an ephemeral
+    throwaway CA minted in tmpfs at container start; it's the closest analog
+    to UniFi NeXT AI SSL Traffic Inspection (which the UX hardware does not
+    support — see §8).
+    """)
+    return
+
+
+@app.cell
+def _():
+    import os as _os
+    import httpx as _httpx
+
+    LAB_ENABLED = _os.environ.get("LAB_ENABLED", "0") == "1"
+    POLICY_URL = _os.environ.get("POLICY_PROXY_ADMIN", "http://policy-proxy:8081")
+    CLIENT_URL = _os.environ.get("LAB_CLIENT_API", "http://lab-client:8080")
+    return CLIENT_URL, LAB_ENABLED, POLICY_URL, _httpx
+
+
+@app.cell
+def _(CLIENT_URL, LAB_ENABLED, POLICY_URL, _httpx, mo):
+    if not LAB_ENABLED:
+        _content = mo.callout(
+            mo.md(
+                "Lab is disabled. Set `LAB_ENABLED=1` and start the sidecars "
+                "with `docker compose --profile lab up -d` to enable."
+            ),
+            kind="info",
+        )
+        _state = None
+    else:
+        try:
+            _r = _httpx.get(f"{POLICY_URL}/policy", timeout=3)
+            _state = _r.json()
+            _content = mo.callout(
+                mo.md(
+                    f"**policy-proxy reachable.** Active policy: "
+                    f"`{_state['active']}`. Available: "
+                    + ", ".join(f"`{p}`" for p in _state["available"])
+                ),
+                kind="success",
+            )
+        except Exception as _e:
+            _state = None
+            _content = mo.callout(
+                mo.md(
+                    f"**Cannot reach policy-proxy at `{POLICY_URL}`** "
+                    f"({type(_e).__name__}: {_e}). Is the lab up?"
+                ),
+                kind="danger",
+            )
+        try:
+            _ch = _httpx.get(f"{CLIENT_URL}/healthz", timeout=3).json()
+            _content = mo.vstack(
+                [
+                    _content,
+                    mo.callout(
+                        mo.md(f"**lab-client healthz:** `{_ch}`"),
+                        kind="success" if _ch.get("egress_via_proxy") else "warn",
+                    ),
+                ]
+            )
+        except Exception as _e:
+            _content = mo.vstack(
+                [
+                    _content,
+                    mo.callout(
+                        mo.md(
+                            f"**Cannot reach lab-client at `{CLIENT_URL}`** ({type(_e).__name__})."
+                        ),
+                        kind="warn",
+                    ),
+                ]
+            )
+    _content
+    return (_state,)
+
+
+@app.cell
+def _(LAB_ENABLED, POLICY_URL, _httpx, _state, mo):
+    if not LAB_ENABLED or _state is None:
+        policy_picker = None
+        apply_button = None
+        _ui = mo.md("")
+    else:
+        policy_picker = mo.ui.dropdown(
+            options=_state["available"],
+            value=_state["active"],
+            label="Policy",
+        )
+        apply_button = mo.ui.run_button(label="Apply policy")
+        _ui = mo.hstack([policy_picker, apply_button])
+    _ui
+    return apply_button, policy_picker
+
+
+@app.cell
+def _(LAB_ENABLED, POLICY_URL, _httpx, apply_button, mo, policy_picker):
+    if not LAB_ENABLED or policy_picker is None or apply_button is None:
+        _result = mo.md("")
+    elif apply_button.value:
+        try:
+            _r = _httpx.post(
+                f"{POLICY_URL}/policy",
+                json={"name": policy_picker.value},
+                timeout=5,
+            )
+            _result = mo.callout(mo.md(f"**Applied:** `{_r.json()}`"), kind="success")
+        except Exception as _e:
+            _result = mo.callout(
+                mo.md(f"**Apply failed:** {type(_e).__name__}: {_e}"),
+                kind="danger",
+            )
+    else:
+        _result = mo.md("_Pick a policy and click Apply._")
+    _result
+    return
+
+
+@app.cell
+def _(CLIENT_URL, LAB_ENABLED, _httpx, mo):
+    if not LAB_ENABLED:
+        run_lab_button = None
+        _ui = mo.md("")
+    else:
+        run_lab_button = mo.ui.run_button(label="Run probes through lab-client")
+        _ui = run_lab_button
+    _ui
+    return (run_lab_button,)
+
+
+@app.cell
+def _(CLIENT_URL, LAB_ENABLED, _httpx, mo, run_lab_button):
+    if not LAB_ENABLED or run_lab_button is None or not run_lab_button.value:
+        _out = mo.md("")
+    else:
+        try:
+            _r = _httpx.post(
+                f"{CLIENT_URL}/probes/run",
+                json={"names": ["kb_curls", "tls_issuers"]},
+                timeout=60,
+            )
+            _data = _r.json()
+            _kb_rows = [
+                f"| `{p['name']}` | `{p['url']}` | {p['expected']} | {p['code']} | "
+                f"{p['elapsed_s'] * 1000:.0f} ms | {p['verdict']} |"
+                for p in _data.get("kb_curls", [])
+            ]
+            _kb_table = (
+                "**KB curl probes via proxy:**\n\n"
+                "| Probe | URL | Expected | Got | Time | Verdict |\n"
+                "|---|---|---|---|---|---|\n" + "\n".join(_kb_rows)
+            )
+            _tls_rows = [
+                f"| `{t['host']}` | {t['role']} | `{t['issuer']}` |"
+                for t in _data.get("tls_issuers", [])
+            ]
+            _tls_table = (
+                "\n\n**TLS issuer through proxy:**\n\n"
+                "| Host | Role | Issuer (as seen through proxy) |\n"
+                "|---|---|---|\n" + "\n".join(_tls_rows)
+            )
+            _out = mo.md(_kb_table + _tls_table)
+        except Exception as _e:
+            _out = mo.callout(
+                mo.md(f"**Probe run failed:** {type(_e).__name__}: {_e}"),
+                kind="danger",
+            )
+    _out
     return
 
 

@@ -1,0 +1,29 @@
+# Stateless Squid forward proxy for the Absolute USDC lab.
+# Hot-swappable policy lives at /etc/squid/active-policy.conf (a symlink the
+# admin API rewrites). Logs go to stdout/stderr; cache is disabled.
+
+# --- Network surface ---------------------------------------------------------
+http_port 3128 ssl-bump cert=/etc/squid/ssl_cert/ca.pem generate-host-certificates=on dynamic_cert_mem_cache_size=4MB
+acl localnet src 172.16.0.0/12 10.0.0.0/8 192.168.0.0/16
+
+# --- Logging -----------------------------------------------------------------
+access_log stdio:/dev/stdout
+cache_log /dev/stderr
+cache_store_log none
+# PID lives on tmpfs at /var/run (mounted writable in compose).
+pid_filename /var/run/squid.pid
+coredump_dir /tmp
+
+# --- No cache (KB explicitly forbids caching agent traffic) -----------------
+cache deny all
+cache_mem 0 MB
+
+# --- SSL bump prerequisites -------------------------------------------------
+sslcrtd_program /usr/lib/squid/security_file_certgen -s /tmp/ssl_db -M 4MB
+sslcrtd_children 2 startup=1 idle=1
+
+# --- Active policy (rewritten by admin API into a tmpfs path) --------------
+include /etc/squid/runtime/active-policy.conf
+
+# Default deny — fragments below MUST explicitly allow what they want.
+http_access deny all
